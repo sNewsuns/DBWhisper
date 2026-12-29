@@ -45,7 +45,7 @@ DBWhisper/
 - Windows + PowerShell 5.1 及以上
 - Python 3.14（当前虚拟环境基于此版本）
 - Node.js 20+（当前使用 v26.15.1，npm 11）
-- 无需单独安装 pnpm：启动脚本检测到 pnpm 时用 pnpm，否则自动使用 npm
+- 前端统一使用 npm（仓库锁定 `frontend/package-lock.json`，CI 亦使用 `npm ci`）
 
 ## 首次安装（换机或重装时）
 
@@ -68,10 +68,11 @@ cd ..
 
 ```powershell
 cd D:\DBWhisper
-.\start-dev.ps1
+.\start-dev.ps1              # 开发模式：后端带 --reload
+.\start-dev.ps1 -Stable      # 稳定模式：后端不带 --reload，改 .py 后手动重启
 ```
 
-脚本会分别打开后端与前端两个 PowerShell 窗口，并自动打开浏览器。
+脚本会分别打开后端与前端两个 PowerShell 窗口，并自动打开浏览器。日常联调建议用 `-Stable`，避免 reload 旧 worker 延迟退出造成误判；前端统一走 `npm run dev`。
 
 ### 手动启动
 
@@ -104,6 +105,8 @@ npm run dev
 | `OPENAI_API_KEY` | 大模型 / Embedding API Key |
 | `OPENAI_BASE_URL` | 大模型 / Embedding 接口地址 |
 | `SEARCH_API_KEY` | 联网搜索 API Key（Tavily / Serper / Bing） |
+| `DAMENG_PASSWORD` | 达梦向量库密码 |
+| `DBWHISPER_CORS_ORIGINS` | 允许访问接口的来源，逗号分隔；默认 `http://localhost:5173,http://127.0.0.1:5173`。局域网访问前端时把实际 origin 加进来 |
 
 主要配置项：
 
@@ -115,6 +118,24 @@ npm run dev
 - **联网搜索**：供应商、Key、返回条数、超时。
 
 > 说明：SQL 执行计划解析和规则诊断不依赖任何 API Key，开箱即可演示；知识库问答与 AI 深度分析需要配置大模型 Key。Embedding 已内置本地模型，无需再为知识库单独申请 Embedding Key。
+>
+> 安全提示：`backend/settings.json` 含 API Key 与达梦密码，已被 `.gitignore` 排除，保存时会尝试收紧为仅当前用户可读写（Windows 上受文件系统限制，属 best-effort）。建议生产/共享环境改用上表环境变量注入，并限制 8000 端口的访问来源。
+
+## 开发与自检
+
+```powershell
+# 后端规则回归测试（只需 pydantic，不连库、不调大模型）
+cd D:\DBWhisper
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
+
+# 前端类型检查 + 构建
+cd frontend; npm run build
+```
+
+- `tests/` 覆盖 `sql_facts`（原始 SQL 结构化）、`sql_link`（步骤 ↔ SQL 片段指向）、`sql_engine`（解析/体检/诊断幂等）、`dba_sql`（针对性排查 SQL、正常步不铺查询、无占位符）。这些规则代码改动频繁，加新规则时建议同步补用例。
+- `.github/workflows/ci.yml` 在 push / PR 时自动跑上述后端测试与前端构建。
+- 后端请求日志落在 `data/logs/access.log`（method / path / status / 耗时），排查慢请求时可直接查看；写日志失败不影响接口。
+- 上传、切片预览、问答等重活通过线程池执行，不会阻塞事件循环；会话历史在内存中带 7 天 TTL 与 500 会话上限，重启后清空。
 
 ## 功能与使用
 

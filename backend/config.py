@@ -29,6 +29,10 @@ def get_settings() -> Settings:
 
 def save_settings(settings: Settings) -> None:
     CONFIG_PATH.write_text(json.dumps(settings.model_dump(), ensure_ascii=False, indent=2), encoding='utf-8')
+    # 配置文件含 API Key / 数据库密码，尽量收紧为仅当前用户可读写。
+    # Windows 上 chmod 只能改只读位，属 best-effort，不因权限问题让保存失败。
+    try: CONFIG_PATH.chmod(0o600)
+    except OSError: pass
 
 def update_settings(data: dict) -> Settings:
     global _settings

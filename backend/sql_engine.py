@@ -505,6 +505,13 @@ def diagnose(plan: PlanResult, sql: str = '') -> list[Issue]:
     # 前端会先调 /parse 再调 /analyze，两次都会走到这里；先清空上一轮结果避免重复累加
     reset_diagnosis(plan)
     issues = []
+    # 达梦统计信息过程需要模式名：优先用原始 SQL 里显式写的模式，取不到就用默认 SYSDBA。
+    # 不输出 <模式名> 这类占位符——用户明确要求排查建议也按原始语句填好、不让手工补。
+    try:
+        from .sql_facts import parse_sql
+        sql_schema = parse_sql(sql).schema
+    except Exception:
+        sql_schema = ''
     def add(node, severity, kind, title, description, suggestions):
         issue = Issue(id=f'i{len(issues)+1}', node_id=node.id, severity=severity, issue_type=kind,
                       title=title, description=description, suggestions=suggestions)
@@ -546,7 +553,7 @@ def diagnose(plan: PlanResult, sql: str = '') -> list[Issue]:
                     f'预估 {node.rows:,} 行，实际 {node.actual_rows:,} 行。优化器可能基于错误基数选择了不合适的连接方式。',
                     ['更新表和索引统计信息后重新检查计划。', '检查关联列数据分布、空值和倾斜情况。'])
         if plan.dialect == 'dameng':
-            _diagnose_dameng(node, add)
+            _diagnose_dameng(node, add, sql_schema)
         node.severity = 'info'
         related = [i for i in issues if i.node_id == node.id]
         if related: node.severity = max((i.severity for i in related), key=lambda s: SEVERITY_RANK[s])
@@ -573,7 +580,9 @@ def diagnose(plan: PlanResult, sql: str = '') -> list[Issue]:
     issues.sort(key=lambda i: SEVERITY_RANK[i.severity], reverse=True)
     return issues
 
-def _diagnose_dameng(node: PlanNode, add) -> None:
+def _diagnose_dameng(node: PlanNode, add, sql_schema: str = '') -> None:
+    # 模式名按原始 SQL 填好；SQL 没写模式名时用达梦默认 SYSDBA，不输出 <模式名> 占位符
+    schema = sql_schema or 'SYSDBA'
     """达梦 DM8 执行计划规则诊断，按算子与补充信息识别常见瓶颈。"""
     op = node.operation.upper()
     raw = node.raw or {}
@@ -585,7 +594,7 @@ def _diagnose_dameng(node: PlanNode, add) -> None:
         add(node, level, 'full_table_scan', f'{node.table or "数据表"} 存在全表扫描（CSCN2）',
             '达梦通过聚集索引全扫描读取整张表，大表上通常是主要 IO 来源。' + (node.explanation or ''),
             ['检查 WHERE、JOIN 条件列是否有可用二级索引，并确认列类型一致。',
-             f'统计信息过期也会导致选择全表扫描，可在测试环境执行：CALL SP_TAB_INDEX_STAT_INIT(\'<模式名>\', \'{node.table or "表名"}\');',
+             f'统计信息过期也会导致选择全表扫描，可在测试环境执行：CALL SP_TAB_INDEX_STAT_INIT(\'{schema}\', \'{node.table or "表名"}\');' + ('' if sql_schema else '（未写模式名时按默认模式 SYSDBA，若表在其他模式请改成实际模式名）'),
              '结合表大小判断：小表全扫可以接受，无需强行加索引。'])
     if 'EXP_CAST' in extra.upper():
         add(node, 'high', 'implicit_cast', '存在隐式类型转换（exp_cast）',

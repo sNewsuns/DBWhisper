@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import shutil
+import time
 import uuid
 from pathlib import Path
 
@@ -30,8 +31,25 @@ UPLOAD_DIR = DATA_DIR / 'uploads'
 # 全局单例缓存：当配置签名变化时自动重建向量存储连接
 _store = None
 _store_signature = None
-# 会话历史保留在内存中（进程重启后清空）
+# 会话历史保留在内存中（进程重启后清空）；带 TTL 与条数上限，避免长期运行无限增长
 _histories: dict[str, list[dict]] = {}
+_history_touched: dict[str, float] = {}
+_HISTORY_TTL_SECONDS = 7 * 24 * 3600   # 7 天没再提问的会话自动回收
+_HISTORY_MAX_SESSIONS = 500
+
+
+def _prune_histories() -> None:
+    """清理过期会话；超过最大会话数时再按最近活跃时间淘汰最旧的。"""
+    now = time.time()
+    for sid, touched in list(_history_touched.items()):
+        if now - touched > _HISTORY_TTL_SECONDS:
+            _history_touched.pop(sid, None)
+            _histories.pop(sid, None)
+    if len(_histories) > _HISTORY_MAX_SESSIONS:
+        ordered = sorted(_history_touched, key=lambda s: _history_touched[s])
+        for sid in ordered[:len(_histories) - _HISTORY_MAX_SESSIONS]:
+            _history_touched.pop(sid, None)
+            _histories.pop(sid, None)
 
 # 已知不提供 /embeddings 的大模型服务，用于给外部 API 模式提供友好报错
 _NO_EMBEDDING_HOSTS = ('api.deepseek.com',)
@@ -570,6 +588,7 @@ def clear_knowledge():
             warnings.append(f'向量库清理未完全成功：{exc}')
     reset_store()
     _histories.clear()
+    _history_touched.clear()
     try:
         registry.reset()
     except BaseException as exc:
@@ -954,6 +973,7 @@ def chat(session_id: str, message: str, model: str, top_k: int, deep: bool, loca
     """
     settings = get_settings()
     strict = getattr(settings, 'strict_grounding', True)
+    _prune_histories()
     temp_store = None
     try:
         if filename and content:
@@ -1000,6 +1020,7 @@ def chat(session_id: str, message: str, model: str, top_k: int, deep: bool, loca
                             'metadata': {'title': source['title'], 'source': source['url']}, 'score': 0})
         history.extend([{'role': 'user', 'content': message}, {'role': 'assistant', 'content': answer}])
         _histories[session_id] = history[-settings.max_history * 2:]
+        _history_touched[session_id] = time.time()
         return {
             'answer': answer, 'sources': sources, 'session_id': session_id,
             'thinking': ('已完成扩展检索与资料交叉核对。' if deep else None),

@@ -1,18 +1,64 @@
 """DBWhisper 后端 API 入口：系统设置、知识库、问答与 SQL 执行计划分析。"""
 
+import logging
+import os
+import time
 from pathlib import Path
+
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
 from .config import get_settings, public_settings, update_settings, reset_settings
 from .schemas import Settings, ParseRequest, AnalyzeRequest, AnalysisResponse, DbaContextRequest
 from .sql_engine import PlanParser, analyze_plan, fetch_explain, fill_plain_explanations, diagnose
 from . import rag
 
 app = FastAPI(title='DBWhisper API', version='1.0.0', description='LangChain 知识库与 SQL 执行计划智能分析')
-app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'], allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
+
+# CORS 放行来源可配置：局域网/自定义端口部署时用 DBWHISPER_CORS_ORIGINS 逗号分隔覆盖。
+# 生产环境（后端 8000 直接托管前端 dist）与接口同源，不依赖 CORS。
+_DEFAULT_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173']
+_cors_env = os.getenv('DBWHISPER_CORS_ORIGINS', '').strip()
+_allowed_origins = [x.strip() for x in _cors_env.split(',') if x.strip()] if _cors_env else _DEFAULT_ORIGINS
+app.add_middleware(CORSMiddleware, allow_origins=_allowed_origins, allow_credentials=True,
+                   allow_methods=['*'], allow_headers=['*'])
+
+# 访问日志：记录 method / path / status / 耗时，便于定位「哪个请求慢」。
+# 写文件失败不影响请求（例如只读部署），日志降级为不落盘。
+_access_log = logging.getLogger('dbwhisper.access')
+_access_log.setLevel(logging.INFO)
+try:
+    _log_dir = Path(__file__).resolve().parent.parent / 'data' / 'logs'
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    _handler = logging.FileHandler(_log_dir / 'access.log', encoding='utf-8')
+    _handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+    if not _access_log.handlers:
+        _access_log.addHandler(_handler)
+    _access_log.propagate = False
+except OSError:
+    pass
+
+
+@app.middleware('http')
+async def access_log_middleware(request: Request, call_next):
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    except Exception:
+        status = 500
+        raise
+    finally:
+        elapsed = (time.perf_counter() - started) * 1000
+        try:
+            _access_log.info('%s %s %s %.1fms', request.method, request.url.path, status, elapsed)
+        except Exception:
+            pass
 
 # 全局异常处理：ValueError 统一转 400，便于前端直接展示中文提示
 @app.exception_handler(ValueError)
@@ -98,7 +144,9 @@ def test_dameng():
 async def knowledge_upload(file: UploadFile = File(...)):
     content = await file.read(100 * 1024 * 1024 + 1)
     if len(content) > 100 * 1024 * 1024: raise HTTPException(413, '单个文件不能超过 100 MB')
-    try: return rag.upload_document(file.filename or 'document.txt', content)
+    try:
+        # 文档解析 + 切片 + 向量化是 CPU/IO 重活，放线程池执行，避免阻塞事件循环
+        return await run_in_threadpool(rag.upload_document, file.filename or 'document.txt', content)
     except ImportError as exc: raise HTTPException(400, f'缺少文档解析依赖：{exc.name}，请安装 requirements.txt') from exc
     except ValueError as exc: raise HTTPException(400, str(exc)) from exc
     except Exception as exc: raise HTTPException(500, f'文档索引失败：{exc}') from exc
@@ -161,7 +209,8 @@ async def knowledge_chunk_preview(file: UploadFile = File(...), strategies: str 
     if len(content) > 100 * 1024 * 1024: raise HTTPException(413, '单个文件不能超过 100 MB')
     wanted = [s.strip() for s in strategies.split(',') if s.strip()] or None
     try:
-        return rag.chunk_preview(file.filename or 'document.txt', content, wanted)
+        # 切片预览要跑多套策略的文本切分，同样交给线程池
+        return await run_in_threadpool(rag.chunk_preview, file.filename or 'document.txt', content, wanted)
     except ValueError as exc: raise HTTPException(400, str(exc)) from exc
     except Exception as exc: raise HTTPException(400, f'切片预览失败：{exc}') from exc
 
@@ -183,7 +232,11 @@ async def chat_endpoint(
         if len(content) > 100 * 1024 * 1024: raise HTTPException(413, '附件不能超过 100 MB')
         filename = file.filename
     try:
-        return rag.chat(session_id, message, model or get_settings().default_model, max(1, min(20, top_k)), deep, local_upload, enable_web_search, filename, content)
+        # 问答链路含 Embedding 推理、向量检索与最长可达两分钟的大模型调用，
+        # 若直接在 async 路由里同步执行会卡死整个事件循环（连健康检查都排不上队）。
+        return await run_in_threadpool(
+            rag.chat, session_id, message, model or get_settings().default_model,
+            max(1, min(20, top_k)), deep, local_upload, enable_web_search, filename, content)
     except ValueError as exc: raise HTTPException(400, str(exc)) from exc
     except Exception as exc: raise HTTPException(500, f'问答失败：{exc}') from exc
 
