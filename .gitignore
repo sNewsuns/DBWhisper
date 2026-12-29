@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+settings.json
+data/
+backend/data/
+frontend/node_modules/
+frontend/dist/
+*.local
+*.tsbuildinfo
+.DS_Store
+
+# WorkBuddy 项目数据与工作日志（本地保留，不推到远端）
+.workbuddy/
